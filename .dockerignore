@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+.env.txt
+.git/
+.gitignore
+*.ipynb
+*.docx
+*.pdf
+!knowledge_base/*.pdf
+jawaban/
+kode sains data per-13.py
+chatbot.py
+main.py
+README.md
+requirements.txt

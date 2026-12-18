@@ -1,0 +1,19 @@
+# Environment & secrets (NEVER commit)
+.env
+.env.txt
+.streamlit/secrets.toml
+
+# Virtual environment
+.venv/
+venv/
+
+# Python cache & notebook checkpoints
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# Office temporary lock files
+~$*.docx
+~$*.xlsx
+~$*.pptx

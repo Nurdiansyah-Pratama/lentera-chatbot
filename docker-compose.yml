@@ -1,0 +1,10 @@
+services:
+  lentera-chatbot:
+    build: .
+    image: lentera-chatbot:latest
+    container_name: lentera-chatbot
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    restart: unless-stopped
