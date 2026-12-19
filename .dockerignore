@@ -5,6 +5,7 @@ __pycache__/
 *.pyd
 .env
 .env.txt
+.streamlit/secrets.toml
 .git/
 .gitignore
 *.ipynb

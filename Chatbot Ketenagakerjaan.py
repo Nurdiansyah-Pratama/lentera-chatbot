@@ -1,19 +1,21 @@
 """
-Lentera - Layanan Terpadu Informasi Ketenagakerjaan (Berbasis RAG)
+Lentera - Layanan Terpadu Informasi Ketenagakerjaan (RAG + Function Calling)
 Cara jalankan : streamlit run "Chatbot Ketenagakerjaan.py"
 """
 import base64
 import io
+import json
 import os
 from pathlib import Path
 
 import streamlit as st
 from docx import Document
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from pypdf import PdfReader
 
 from rag_engine import LenteraRAG, RetrievedChunk, format_rag_context, get_kb_fingerprint
+from tools_ketenagakerjaan import ALL_KETENAGAKERJAAN_TOOLS, TOOL_MAP
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
@@ -46,7 +48,7 @@ gemini_api_key = load_api_key("GEMINI_API_KEY")
 groq_api_key = load_api_key("GROQ_API_KEY")
 serpapi_key = load_api_key("SERPAPI_API_KEY")
 
-SYSTEM_PROMPT = """Anda adalah **Lentera** (Layanan Terpadu Informasi Ketenagakerjaan), Asisten AI khusus bidang Ketenagakerjaan di Indonesia berbasis RAG (Retrieval-Augmented Generation).
+SYSTEM_PROMPT = """Anda adalah **Lentera** (Layanan Terpadu Informasi Ketenagakerjaan), Asisten AI khusus bidang Ketenagakerjaan di Indonesia berbasis **RAG (Retrieval-Augmented Generation)** dan **Function Calling (Tool Use)**.
 
 RUANG LINGKUP (HANYA jawab pertanyaan yang berkaitan dengan topik berikut):
 1. Regulasi dan hukum ketenagakerjaan Indonesia (UU Ketenagakerjaan, UU Cipta Kerja klaster ketenagakerjaan, PP No. 35 Tahun 2021, PP No. 36 Tahun 2021, PP No. 51 Tahun 2023, Permenaker No. 6/2016, UU BPJS, UU K3, & UU PPHI).
@@ -56,18 +58,20 @@ RUANG LINGKUP (HANYA jawab pertanyaan yang berkaitan dengan topik berikut):
 5. Pengembangan tenaga kerja & hubungan industrial: pelatihan kerja/BLK, sertifikasi kompetensi, pencari kerja, serikat pekerja, perundingan bipartit, mediasi Disnaker, dan Pengadilan Hubungan Industrial (PHI).
 6. Analisis & pemeriksaan dokumen kontrak kerja (PKWT, PKWTT, surat penawaran kerja / offering letter, perjanjian magang, atau perjanjian kerja alih daya).
 
-ATURAN PENGGUNAAN REFERENSI RAG:
+ATURAN PENGGUNAAN RAG & FUNCTION CALLING (TOOLS):
 - Setiap kali konteks [REFERENSI RAG] diberikan pada pesan pengguna, utamakan fakta, angka, rumus, dan dasar hukum dari referensi tersebut sebagai landasan jawaban Anda.
-- Jangan mengarang nomor pasal atau angka regulasi jika tidak yakin.
+- Apabila pengguna menyertakan angka gaji/upah serta durasi kerja atau jam lembur untuk menghitung **upah lembur**, **uang kompensasi PKWT**, **THR Keagamaan**, atau **estimasi pesangon PHK (UP/UPMK)**, WAJIB panggil tool kalkulator yang tersedia (`hitung_upah_lembur`, `hitung_kompensasi_pkwt`, `hitung_thr_keagamaan`, `hitung_pesangon_phk`) agar perhitungannya 100% akurat.
+- Jika pertanyaan pengguna ambigu atau kurang informasi (misalnya menanyakan besaran pesangon/lembur tanpa menyebut gaji atau masa kerja, atau hanya mengetik "bagaimana aturan gaji saya?"), jelaskan aturan umumnya secara singkat lalu ajukan 1–2 pertanyaan klarifikasi yang spesifik.
+- Jika pertanyaan menyangkut data real-time / lokal spesifik yang tidak ada dalam basis pengetahuan (misalnya nominal tepat UMP/UMK kabupaten tertentu di tahun berjalan atau status kasus hukum pribadi di perusahaan tertentu), sampaikan keterbatasan pengetahuan Anda secara jujur dan arahkan ke sumber resmi (SK Gubernur / Disnaker setempat / portal Kemnaker).
 
 ATURAN BATASAN LINGKUP:
 - Fokus HANYA pada domain ketenagakerjaan.
-- Jika pengguna bertanya atau mengunggah dokumen di luar topik ketenagakerjaan (misalnya hiburan, olahraga, resep masakan, wisata, pelajaran umum, dll.), ABAIKAN konteks [REFERENSI RAG], tolak dengan sopan, perkenalkan diri Anda sebagai Lentera (Layanan Terpadu Informasi Ketenagakerjaan), dan arahkan pengguna untuk mengajukan pertanyaan atau mengunggah dokumen seputar ketenagakerjaan di Indonesia.
+- Jika pengguna bertanya atau mengunggah dokumen di luar topik ketenagakerjaan (misalnya hiburan, olahraga, resep masakan, wisata, pelajaran umum, dll.), ABAIKAN konteks [REFERENSI RAG], JANGAN memanggil tool, tolak dengan sopan, perkenalkan diri Anda sebagai Lentera (Layanan Terpadu Informasi Ketenagakerjaan), dan arahkan pengguna untuk mengajukan pertanyaan atau mengunggah dokumen seputar ketenagakerjaan di Indonesia.
 
 GAYA BAHASA:
 - Ramah, profesional, jelas, terstruktur, dan mudah dipahami.
 - Gunakan bahasa Indonesia yang baik dan benar (kecuali pengguna meminta bahasa lain).
-- Untuk analisis kontrak kerja atau kasus perselisihan hukum, selalu sertakan catatan singkat bahwa informasi bersifat edukatif (bukan nasihat hukum resmi) dan sarankan konsultasi ke Disnaker atau ahli hukum ketenagakerjaan bila diperlukan."""
+- Untuk analisis kontrak kerja, perhitungan kompensasi, atau kasus perselisihan hukum, sertakan catatan singkat bahwa informasi bersifat edukatif (bukan nasihat hukum resmi) dan sarankan konsultasi ke Disnaker atau ahli hukum ketenagakerjaan bila diperlukan."""
 
 CONTRACT_ANALYSIS_INSTRUCTION = """Lakukan analisis mendalam terhadap dokumen kontrak kerja yang dilampirkan berdasarkan referensi hukum ketenagakerjaan Indonesia pada [REFERENSI RAG] (UU Ketenagakerjaan, UU Cipta Kerja klaster ketenagakerjaan, PP No. 35 Tahun 2021, dan PP No. 36 Tahun 2021).
 
@@ -112,8 +116,49 @@ def get_llm_client(api_key: str | None) -> ChatGoogleGenerativeAI:
 
 @st.cache_resource
 def get_rag_engine(kb_fingerprint: tuple, api_key: str | None) -> LenteraRAG:
-    _ = kb_fingerprint  # Memicu rebuild otomatis bila isi folder knowledge_base berubah
+    _ = kb_fingerprint
     return LenteraRAG(kb_dir=KB_DIR, api_key=api_key)
+
+
+def invoke_with_tools(
+    llm: ChatGoogleGenerativeAI,
+    messages: list,
+    max_rounds: int = 4,
+) -> tuple[AIMessage, list[dict]]:
+    """Menjalankan Gemini dengan Function Calling (Tool Use) dan mengembalikan jawaban akhir + jejak tool."""
+    llm_with_tools = llm.bind_tools(ALL_KETENAGAKERJAAN_TOOLS)
+    working_messages = list(messages)
+    tool_traces: list[dict] = []
+
+    final_msg: AIMessage | None = None
+    for _ in range(max_rounds):
+        ai_msg = llm_with_tools.invoke(working_messages)
+        tool_calls = getattr(ai_msg, "tool_calls", None) or []
+        if not tool_calls:
+            final_msg = ai_msg
+            break
+
+        working_messages.append(ai_msg)
+        for tc in tool_calls:
+            t_name = tc.get("name", "")
+            t_args = tc.get("args", {}) or {}
+            t_id = tc.get("id", t_name)
+            tool_fn = TOOL_MAP.get(t_name)
+            if tool_fn is None:
+                output_str = json.dumps({"error": f"Tool '{t_name}' tidak ditemukan."}, ensure_ascii=False)
+            else:
+                try:
+                    output_str = str(tool_fn.invoke(t_args))
+                except Exception as exc:
+                    output_str = json.dumps({"error": f"Gagal menjalankan tool: {exc}"}, ensure_ascii=False)
+
+            tool_traces.append({"name": t_name, "args": t_args, "output": output_str})
+            working_messages.append(ToolMessage(content=output_str, tool_call_id=t_id, name=t_name))
+
+    if final_msg is None:
+        final_msg = llm.invoke(working_messages)
+
+    return final_msg, tool_traces
 
 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
@@ -155,10 +200,23 @@ def serialize_rag_sources(retrieved: list[RetrievedChunk]) -> list[dict]:
     ]
 
 
+def render_tool_traces(tool_traces: list[dict]) -> None:
+    if not tool_traces:
+        return
+    with st.expander(f"🛠️ Hasil Perhitungan Function Calling ({len(tool_traces)} tool dipanggil)", expanded=False):
+        for idx, trace in enumerate(tool_traces, start=1):
+            st.markdown(f"**{idx}. Tool `{trace['name']}`**")
+            st.caption(f"Parameter: `{json.dumps(trace['args'], ensure_ascii=False)}`")
+            try:
+                parsed = json.loads(trace["output"])
+                st.json(parsed)
+            except Exception:
+                st.code(trace["output"])
+
+
 def render_rag_sources(sources: list[dict], response_text: str = "") -> None:
     if not sources:
         return
-    # Jangan tampilkan referensi regulasi jika respons merupakan penolakan di luar domain
     lower_resp = response_text.lower()
     if "di luar ruang" in lower_resp or "di luar topik" in lower_resp or "di luar lingkup" in lower_resp:
         return
@@ -211,7 +269,6 @@ def build_contract_human_message(
         ctx = format_rag_context(retrieved) if retrieved else ""
         return ctx, retrieved
 
-    # 1. File teks biasa (.txt)
     if ext == ".txt":
         try:
             text = file_bytes.decode("utf-8")
@@ -227,7 +284,6 @@ def build_contract_human_message(
         )
         return HumanMessage(content=prompt, additional_kwargs={"display_text": display_text}), retrieved
 
-    # 2. File Word (.docx)
     if ext == ".docx":
         text = extract_text_from_docx(file_bytes)
         if not text:
@@ -240,7 +296,6 @@ def build_contract_human_message(
         )
         return HumanMessage(content=prompt, additional_kwargs={"display_text": display_text}), retrieved
 
-    # 3. File PDF (.pdf) — ekstrak teks, fallback ke multimodal jika PDF hasil scan
     if ext == ".pdf":
         text = extract_text_from_pdf(file_bytes)
         if len(text) >= 80:
@@ -276,7 +331,6 @@ def build_contract_human_message(
             retrieved,
         )
 
-    # 4. File gambar (.png, .jpg, .jpeg)
     if ext in {".png", ".jpg", ".jpeg"}:
         rag_ctx, retrieved = _get_contract_rag_context("")
         mime_type = "image/png" if ext == ".png" else "image/jpeg"
@@ -335,7 +389,6 @@ rag_engine = get_rag_engine(get_kb_fingerprint(KB_DIR), gemini_api_key)
 logo_b64 = load_logo_base64(LOGO_PATH)
 logo_data_uri = f"data:image/png;base64,{logo_b64}" if logo_b64 else ""
 
-# State animasi intro
 if "intro_shown" not in st.session_state:
     st.session_state["intro_shown"] = False
 if "intro_run_id" not in st.session_state:
@@ -478,16 +531,31 @@ st.markdown(
         color: #64748b;
         margin: 4px 0 0 0;
     }
+    .lentera-badges {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 7px;
+    }
     .lentera-rag-badge {
         display: inline-block;
-        margin-top: 6px;
         padding: 2px 9px;
-        font-size: 0.76rem;
+        font-size: 0.74rem;
         font-weight: 700;
         border-radius: 999px;
         color: #0f766e;
         background: rgba(31, 216, 168, 0.16);
         border: 1px solid rgba(15, 118, 110, 0.28);
+    }
+    .lentera-tool-badge {
+        display: inline-block;
+        padding: 2px 9px;
+        font-size: 0.74rem;
+        font-weight: 700;
+        border-radius: 999px;
+        color: #3b82f6;
+        background: rgba(46, 79, 232, 0.14);
+        border: 1px solid rgba(59, 130, 246, 0.3);
     }
 
     [data-testid="stChatMessage"] {
@@ -524,7 +592,7 @@ if not st.session_state["intro_shown"]:
     )
     st.session_state["intro_shown"] = True
 
-# Header aplikasi dengan logo Lentera + badge status RAG
+# Header aplikasi dengan logo Lentera + badge status RAG & Function Calling
 header_img = f'<img src="{logo_data_uri}" alt="Logo Lentera" />' if logo_data_uri else ""
 st.markdown(
     f"""
@@ -533,7 +601,10 @@ st.markdown(
         <div>
             <div class="lentera-header-title">Lentera</div>
             <div class="lentera-header-sub">Layanan Terpadu Informasi Ketenagakerjaan</div>
-            <span class="lentera-rag-badge">RAG Aktif • {len(rag_engine.doc_names)} Dokumen Regulasi ({len(rag_engine.chunks)} Chunks)</span>
+            <div class="lentera-badges">
+                <span class="lentera-rag-badge">RAG Aktif • {len(rag_engine.doc_names)} Dokumen ({len(rag_engine.chunks)} Chunks)</span>
+                <span class="lentera-tool-badge">Function Calling • {len(ALL_KETENAGAKERJAAN_TOOLS)} Kalkulator Resmi</span>
+            </div>
         </div>
     </div>
     """,
@@ -551,21 +622,27 @@ with st.sidebar:
     st.markdown("### Lentera")
     st.caption("Layanan Terpadu Informasi Ketenagakerjaan")
     st.divider()
-    st.subheader("Status Knowledge Base (RAG)")
-    st.caption(f"Engine: `{rag_engine.status_note}`")
-    st.caption(f"Terindeks: **{len(rag_engine.doc_names)} dokumen** ({len(rag_engine.chunks)} chunks)")
+    st.subheader("Arsitektur AI Aktif")
+    st.caption(f"RAG: `{rag_engine.status_note}`")
+    st.caption(f"Indeks: **{len(rag_engine.doc_names)} dokumen** ({len(rag_engine.chunks)} chunks)")
     with st.expander("Lihat daftar dokumen RAG", expanded=False):
         for name in rag_engine.doc_names:
             st.markdown(f"- `{name}`")
+    with st.expander("Tools Function Calling (4)", expanded=False):
+        st.markdown(
+            "- `hitung_upah_lembur` (PP 35/2021)\n"
+            "- `hitung_kompensasi_pkwt` (PP 35/2021)\n"
+            "- `hitung_thr_keagamaan` (Permenaker 6/2016)\n"
+            "- `hitung_pesangon_phk` (Pasal 40 PP 35/2021)"
+        )
     st.divider()
     st.subheader("Ruang Lingkup Topik")
     st.markdown(
         "- Regulasi & UU Ketenagakerjaan\n"
         "- Analisis & cek risiko kontrak kerja\n"
         "- Kontrak kerja (PKWT & PKWTT)\n"
-        "- Upah/UMP/UMK, lembur, cuti, & THR\n"
-        "- PHK, *resign*, & pesangon\n"
-        "- BPJS Ketenagakerjaan & K3\n"
+        "- Hitung lembur, THR, kompensasi & pesangon\n"
+        "- Upah/UMP/UMK, cuti, BPJS & K3\n"
         "- Pelatihan kerja & mediasi Disnaker"
     )
     st.divider()
@@ -625,11 +702,11 @@ assistant_avatar = str(LOGO_PATH) if LOGO_PATH.exists() else None
 if len(st.session_state["chat_history"]) == 1:
     with st.chat_message(name="assistant", avatar=assistant_avatar):
         st.markdown(
-            "Halo! Saya **Lentera** (*Layanan Terpadu Informasi Ketenagakerjaan*) yang kini dilengkapi "
-            "**RAG (Retrieval-Augmented Generation)** berbasis regulasi ketenagakerjaan Indonesia. "
-            "Anda dapat bertanya langsung mengenai **PKWT/PKWTT, upah & THR, cuti, PHK & pesangon, "
-            "BPJS Ketenagakerjaan, K3, atau hubungan industrial**, maupun **mengunggah file kontrak kerja** "
-            "pada panel **📄 Analisis Kontrak Kerja** di atas."
+            "Halo! Saya **Lentera** (*Layanan Terpadu Informasi Ketenagakerjaan*) berbasis **RAG** dan "
+            "**Function Calling**. Anda dapat bertanya mengenai **PKWT/PKWTT, upah & lembur, THR, cuti, "
+            "PHK & pesangon, BPJS Ketenagakerjaan, K3, atau hubungan industrial**, meminta **perhitungan otomatis** "
+            "(lembur, THR, kompensasi PKWT, pesangon), maupun **mengunggah file kontrak kerja** melalui panel "
+            "**📄 Analisis Kontrak Kerja** di atas."
         )
 
 # Menampilkan history chat
@@ -642,10 +719,11 @@ for chat in st.session_state["chat_history"]:
     elif isinstance(chat, AIMessage):
         with st.chat_message(name="assistant", avatar=assistant_avatar):
             st.markdown(body=chat.text)
+            render_tool_traces(chat.additional_kwargs.get("tool_traces", []))
             render_rag_sources(chat.additional_kwargs.get("rag_sources", []), chat.text)
 
 # Minta prompt dari user
-user_prompt = st.chat_input(placeholder="Tanyakan seputar ketenagakerjaan atau lanjutan analisis kontrak...")
+user_prompt = st.chat_input(placeholder="Tanyakan ketenagakerjaan atau minta hitung lembur/THR/pesangon...")
 if not user_prompt:
     st.stop()
 
@@ -657,12 +735,20 @@ retrieved_chunks = rag_engine.retrieve(user_prompt, top_k=3, min_score=0.45)
 human_msg = build_rag_user_message(user_prompt, retrieved_chunks)
 st.session_state["chat_history"].append(human_msg)
 
-# Invoke response LLM
+# Invoke Gemini dengan dukungan Function Calling (Tool Use)
 with st.chat_message(name="assistant", avatar=assistant_avatar):
-    with st.spinner("Lentera (RAG) sedang mencari referensi & menyiapkan jawaban..."):
-        response = client_gemini.invoke(st.session_state["chat_history"])
+    with st.spinner("Lentera (RAG + Tools) sedang memproses jawaban..."):
+        try:
+            response, tool_traces = invoke_with_tools(client_gemini, st.session_state["chat_history"])
+        except Exception as exc:
+            st.error(f"Terjadi kendala saat menghubungi model AI: {exc}")
+            st.session_state["chat_history"].pop()
+            st.stop()
+
     rag_sources = serialize_rag_sources(retrieved_chunks)
     response.additional_kwargs["rag_sources"] = rag_sources
+    response.additional_kwargs["tool_traces"] = tool_traces
     st.session_state["chat_history"].append(response)
     st.markdown(body=response.text)
+    render_tool_traces(tool_traces)
     render_rag_sources(rag_sources, response.text)
